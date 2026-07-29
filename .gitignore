@@ -32,3 +32,9 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Finder (MacOS) folder config
 .DS_Store
+
+# Cloudflare wrangler
+.wrangler
+
+# generated landing page (built by scripts/build.ts from games.json)
+public/index.html
