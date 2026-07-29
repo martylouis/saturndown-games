@@ -1,0 +1,1000 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Saturn Down: Jmack's Journey</title>
+<style>
+  /* ---- Page chrome: dive-bar gig poster vibes ---- */
+  html,body{
+    margin:0; padding:0; height:100%;
+    background:#0b0710;
+    background-image:
+      radial-gradient(1200px 600px at 50% -10%, #2a0f3a 0%, transparent 60%),
+      radial-gradient(900px 500px at 50% 115%, #3a0f14 0%, transparent 55%);
+    display:flex; align-items:center; justify-content:center;
+    font-family:"Courier New", monospace; color:#e8ddc8;
+    overflow:hidden;
+  }
+  #wrap{ text-align:center; }
+  #marquee{
+    letter-spacing:.35em; font-size:11px; text-transform:uppercase;
+    color:#b78be0; margin-bottom:8px; opacity:.85;
+  }
+  canvas{
+    background:#000; display:block;
+    border:3px solid #46265e;
+    box-shadow:0 0 60px rgba(160,60,255,.25), 0 0 12px rgba(255,80,40,.25) inset;
+    image-rendering:pixelated;
+  }
+  #footer{ font-size:11px; color:#8a7aa0; margin-top:8px; letter-spacing:.15em; }
+  kbd{ background:#221533; border:1px solid #5a3b7d; border-radius:3px; padding:0 5px; color:#e8ddc8;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="marquee">★ one night only ★ doors at 8 ★ no refunds ★</div>
+  <canvas id="game" width="900" height="600"></canvas>
+  <div id="footer"><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> move &nbsp;·&nbsp; <kbd>Enter</kbd> confirm &nbsp;·&nbsp; <kbd>M</kbd> mute</div>
+</div>
+
+<script>
+"use strict";
+/* =====================================================================
+   SATURN DOWN: JMACK'S JOURNEY
+   A frantic 4-level arcade odyssey. 100% canvas primitives + Web Audio.
+   ===================================================================== */
+
+const cvs = document.getElementById("game");
+const ctx = cvs.getContext("2d");
+const W = cvs.width, H = cvs.height;
+const HUD_H = 50;                       // reserved top strip for the HUD
+
+/* ---------------------------------------------------------------------
+   INPUT
+--------------------------------------------------------------------- */
+const keys = {};
+addEventListener("keydown", e => {
+  if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"," "].includes(e.key)) e.preventDefault();
+  keys[e.key] = true;
+  if (e.key === "m" || e.key === "M") Audio.toggleMute();
+  if (e.key === "Enter") onEnter();
+});
+addEventListener("keyup", e => { keys[e.key] = false; });
+
+/* ---------------------------------------------------------------------
+   TINY HELPERS
+--------------------------------------------------------------------- */
+const rnd  = (a,b) => a + Math.random()*(b-a);
+const pick = arr => arr[(Math.random()*arr.length)|0];
+const clamp= (v,a,b) => Math.max(a, Math.min(b, v));
+const aabb = (a,b) => a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+
+function rr(x,y,w,h,r){ // rounded rect path
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);
+  ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);     ctx.arcTo(x,y,x+w,y,r);
+  ctx.closePath();
+}
+function txt(s,x,y,size,color,align="center",font='Impact,"Arial Black",sans-serif'){
+  ctx.fillStyle = color; ctx.font = `${size}px ${font}`;
+  ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.fillText(s,x,y);
+}
+
+/* ---------------------------------------------------------------------
+   FLOATING POPUP TEXT  ("+75 GOLDFISH!", "OW!", etc.)
+--------------------------------------------------------------------- */
+const popups = [];
+function popup(text, x, y, color="#ffd24a", size=16){
+  popups.push({text, x, y, color, size, t:1.3});
+}
+function updatePopups(dt){
+  for (let i=popups.length-1; i>=0; i--){
+    const p = popups[i]; p.t -= dt; p.y -= 34*dt;
+    if (p.t <= 0) popups.splice(i,1);
+  }
+}
+function drawPopups(){
+  for (const p of popups){
+    ctx.globalAlpha = Math.min(1, p.t);
+    txt(p.text, p.x, p.y, p.size, p.color);
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ---------------------------------------------------------------------
+   WEB AUDIO ENGINE — distorted rock riff, synthesized from scratch
+--------------------------------------------------------------------- */
+const Audio = (() => {
+  let ac=null, master=null, dist=null, muted=false, started=false;
+  let nextNote=0, step=0, timerId=null, intense=false;
+
+  // driving E-minor pentatonic riff (Hz). 0 = rest, chords get a 5th stacked.
+  const RIFF = [82.41,82.41,0,82.41, 98,0,82.41,110, 82.41,82.41,0,123.47, 110,98,82.41,0];
+  const LEAD = [329.6,0,392,0, 440,392,329.6,0, 493.9,440,392,0, 329.6,392,440,493.9];
+
+  function distortionCurve(k){
+    const n=1024, c=new Float32Array(n);
+    for (let i=0;i<n;i++){ const x=i*2/n-1; c[i]=(3+k)*x*20*(Math.PI/180)/(Math.PI+k*Math.abs(x)); }
+    return c;
+  }
+  function ensure(){
+    if (ac) return;
+    ac = new (window.AudioContext||window.webkitAudioContext)();
+    master = ac.createGain(); master.gain.value = 0.26;
+    dist = ac.createWaveShaper(); dist.curve = distortionCurve(380); dist.oversample="4x";
+    const lp = ac.createBiquadFilter(); lp.type="lowpass"; lp.frequency.value = 3200;
+    dist.connect(lp); lp.connect(master); master.connect(ac.destination);
+  }
+  // one distorted power-chord pluck
+  function chug(freq, t, dur, gainVal){
+    const o1=ac.createOscillator(), o2=ac.createOscillator(), g=ac.createGain();
+    o1.type="sawtooth"; o2.type="square";
+    o1.frequency.value=freq; o2.frequency.value=freq*1.5;         // root + fifth
+    g.gain.setValueAtTime(gainVal,t);
+    g.gain.exponentialRampToValueAtTime(0.001, t+dur);
+    o1.connect(g); o2.connect(g); g.connect(dist);
+    o1.start(t); o2.start(t); o1.stop(t+dur+0.02); o2.stop(t+dur+0.02);
+  }
+  function kick(t){
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.frequency.setValueAtTime(140,t); o.frequency.exponentialRampToValueAtTime(38,t+0.12);
+    g.gain.setValueAtTime(0.9,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.15);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t+0.16);
+  }
+  function noiseHit(t, dur, hp, vol){
+    const len=ac.sampleRate*dur, buf=ac.createBuffer(1,len,ac.sampleRate), d=buf.getChannelData(0);
+    for (let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+    const s=ac.createBufferSource(); s.buffer=buf;
+    const f=ac.createBiquadFilter(); f.type="highpass"; f.frequency.value=hp;
+    const g=ac.createGain(); g.gain.value=vol;
+    s.connect(f); f.connect(g); g.connect(master); s.start(t);
+  }
+  function schedule(){
+    const bpm = intense ? 182 : 148;
+    const stepDur = 60/bpm/2;                                     // 8th notes
+    while (nextNote < ac.currentTime + 0.12){
+      const s = step % 16, t = nextNote;
+      if (RIFF[s]) chug(RIFF[s]*(intense&&s%4===0?2:1), t, stepDur*0.95, intense?0.5:0.4);
+      if (intense && LEAD[s]) chug(LEAD[s], t, stepDur*0.9, 0.18); // screaming lead layer
+      if (s%4===0) kick(t);
+      if (s===4||s===12) noiseHit(t,0.12,1800,0.5);                // snare
+      noiseHit(t,0.03,7000,0.12);                                  // hat
+      nextNote += stepDur; step++;
+    }
+  }
+  return {
+    start(){
+      ensure();
+      if (ac.state==="suspended") ac.resume();
+      if (!started){ started=true; nextNote=ac.currentTime+0.05; step=0;
+        timerId=setInterval(schedule,25); }
+    },
+    setIntense(v){ intense=v; },
+    toggleMute(){ muted=!muted; if (master) master.gain.value = muted?0:0.26; },
+    sfx(type){ // little one-shot effects
+      if (!ac||muted) return; const t=ac.currentTime;
+      if (type==="hit")   { noiseHit(t,0.2,400,0.7); }
+      if (type==="pickup"){ chug(660,t,0.12,0.25); chug(880,t+0.09,0.15,0.25); }
+      if (type==="win")   { [330,415,494,660].forEach((f,i)=>chug(f,t+i*0.09,0.3,0.3)); }
+      if (type==="shroom"){ const o=ac.createOscillator(),g=ac.createGain();
+        o.type="sine"; o.frequency.setValueAtTime(300,t);
+        o.frequency.exponentialRampToValueAtTime(1200,t+0.5);
+        g.gain.setValueAtTime(0.2,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.6);
+        o.connect(g); g.connect(master); o.start(t); o.stop(t+0.6); }
+    }
+  };
+})();
+
+/* ---------------------------------------------------------------------
+   GLOBAL GAME STATE
+--------------------------------------------------------------------- */
+const LEVEL_INFO = {
+  1:{ name:"THE HOUSE", sub:"Level 1 — Side-Scrolling Escape",
+      goal:"Reach the front door. Jill is... not thrilled you're leaving.",
+      tips:["← → walk    ↑ jump    ↓ duck",
+            "DUCK under Jill's spinning meat tenderizers",
+            "JUMP the rolling Harry Styles vinyl",
+            "Scotch Eggs = +1 HP   ·   Goldfish = +75 pts"] },
+  2:{ name:"THE COMMUTE", sub:"Level 2 — Top-Down Road Rage",
+      goal:"Reach the venue before the clock hits zero.",
+      tips:["← → steer the Saturn (the car, not the planet)",
+            "Cops weave. Minivans & MDXs drift. Teslas do NOT slow down.",
+            "Crashes cost health and momentum."] },
+  3:{ name:"BACKSTAGE", sub:"Level 3 — The Gauntlet",
+      goal:"Get from the loading dock to the stage door up top.",
+      tips:["← → ↑ ↓ move",
+            "Melanie is texting you. Physically. Dodge the bubbles.",
+            "Welbuilt's mushrooms INVERT your controls for 5s",
+            "The Head guards the stage door. Time your run."] },
+  4:{ name:"THE STAGE", sub:"Level 4 — Survive The Set",
+      goal:"Survive 30 seconds of Joel & Combs' produce-based criticism.",
+      tips:["← → dodge along the stage",
+            "Tomatoes hurt. 'BOO's hurt more (emotionally the same).",
+            "Outlast the timer and ROCK IT."] },
+};
+
+const G = {
+  state:"menu",       // menu | intro | play | dead | won
+  level:1,
+  score:0,
+  health:3, maxHealth:5,
+  inv:0,              // invulnerability seconds after a hit
+  deathMsg:"",
+  time:0,             // global clock for animations
+  shake:0,
+};
+
+function hurt(msg, x, y){
+  if (G.inv > 0) return false;
+  G.health--; G.inv = 1.4; G.shake = 0.35;
+  Audio.sfx("hit");
+  popup(msg, x, y, "#ff5a5a", 18);
+  if (G.health <= 0){ G.state = "dead"; G.deathMsg = msg; }
+  return true;
+}
+function addScore(n, label, x, y){
+  G.score += n; Audio.sfx("pickup");
+  if (label) popup(`+${n} ${label}`, x, y, "#7dffa1", 15);
+}
+function startLevel(n){
+  G.level = n; G.state = "intro";
+}
+function beginPlay(){
+  G.state = "play"; G.inv = 1;
+  LEVELS[G.level].reset();
+}
+function levelComplete(){
+  addScore(250, "", 0, 0);
+  popup("LEVEL CLEAR! +250", W/2, H/2, "#ffd24a", 26);
+  if (G.level === 4){ G.state = "won"; Audio.setIntense(true); Audio.sfx("win"); }
+  else startLevel(G.level + 1);
+}
+function onEnter(){
+  Audio.start();
+  if (G.state === "menu")       { G.score=0; G.health=3; Audio.setIntense(false); startLevel(1); }
+  else if (G.state === "intro") beginPlay();
+  else if (G.state === "dead")  { G.health=3; startLevel(G.level); } // retry the level you died on
+  else if (G.state === "won")   { Audio.setIntense(false); G.state = "menu"; }
+}
+
+/* ---------------------------------------------------------------------
+   CHARACTER ART (all primitives)
+--------------------------------------------------------------------- */
+// Jmack, side view — shaggy hair, open shirt, leather pants, pure charisma.
+function drawJmackSide(x, y, h, walkT, ducking, facing=1){
+  // (x,y) = feet center. h = current height.
+  ctx.save(); ctx.translate(x,y); ctx.scale(facing,1);
+  const flash = G.inv>0 && (G.time*12|0)%2===0;
+  ctx.globalAlpha = flash ? 0.35 : 1;
+  const legH = ducking? 10 : 24, torsoH = h - legH - 18;
+  // legs (leather pants) with strut
+  ctx.fillStyle="#1a1a1f";
+  const sw = Math.sin(walkT*10)*(ducking?1:5);
+  ctx.fillRect(-8+sw, -legH, 7, legH);
+  ctx.fillRect( 2-sw, -legH, 7, legH);
+  // torso: open white shirt over chest
+  ctx.fillStyle="#e8e2d0";
+  ctx.fillRect(-10, -legH-torsoH, 20, torsoH);
+  ctx.fillStyle="#c8956c";                      // the famous chest V
+  ctx.beginPath(); ctx.moveTo(0,-legH-torsoH); ctx.lineTo(-6,-legH-torsoH);
+  ctx.lineTo(0,-legH-torsoH*0.35); ctx.lineTo(6,-legH-torsoH); ctx.closePath(); ctx.fill();
+  // necklace
+  ctx.strokeStyle="#d4af37"; ctx.beginPath();
+  ctx.arc(0,-legH-torsoH+6,5,0.2,Math.PI-0.2); ctx.stroke();
+  // head + shaggy hair
+  ctx.fillStyle="#c8956c"; ctx.beginPath(); ctx.arc(1,-legH-torsoH-9,8,0,7); ctx.fill();
+  ctx.fillStyle="#241a12";
+  ctx.beginPath(); ctx.arc(0,-legH-torsoH-12,10,Math.PI*0.9,Math.PI*2.15); ctx.fill();
+  ctx.fillRect(-10,-legH-torsoH-12, 6, 14);     // flowing locks
+  ctx.fillRect(-13,-legH-torsoH-8, 4, 12);
+  // face
+  ctx.fillStyle="#000"; ctx.fillRect(4,-legH-torsoH-11,2,2);
+  ctx.globalAlpha=1; ctx.restore();
+}
+// Jmack, top-down — a mop of hair with shoulders.
+function drawJmackTop(x, y, tremble=0){
+  ctx.save(); ctx.translate(x + rnd(-tremble,tremble), y + rnd(-tremble,tremble));
+  const flash = G.inv>0 && (G.time*12|0)%2===0;
+  ctx.globalAlpha = flash?0.35:1;
+  ctx.fillStyle="#e8e2d0"; ctx.beginPath(); ctx.ellipse(0,2,13,9,0,0,7); ctx.fill(); // shoulders
+  ctx.fillStyle="#241a12"; ctx.beginPath(); ctx.arc(0,-2,9,0,7); ctx.fill();          // hair
+  ctx.fillStyle="#c8956c"; ctx.beginPath(); ctx.arc(0,-5,3.5,0,7); ctx.fill();        // forehead
+  ctx.globalAlpha=1; ctx.restore();
+}
+function drawHeart(x,y,filled){
+  ctx.fillStyle = filled ? "#ff4d6d" : "#3a2a3a";
+  ctx.beginPath();
+  ctx.moveTo(x,y+4);
+  ctx.arc(x-4,y,4.6,Math.PI*0.15,Math.PI*1.1);
+  ctx.arc(x+4,y,4.6,Math.PI*1.9,Math.PI*0.85);
+  ctx.lineTo(x,y+11); ctx.closePath(); ctx.fill();
+}
+
+/* ---------------------------------------------------------------------
+   HUD
+--------------------------------------------------------------------- */
+function drawHUD(extra){
+  const g = ctx.createLinearGradient(0,0,0,HUD_H);
+  g.addColorStop(0,"#17081f"); g.addColorStop(1,"#0d0512");
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,HUD_H);
+  ctx.strokeStyle="#5a3b7d"; ctx.beginPath();
+  ctx.moveTo(0,HUD_H+0.5); ctx.lineTo(W,HUD_H+0.5); ctx.stroke();
+
+  txt(`SCORE ${G.score}`, 16, 25, 20, "#ffd24a", "left");
+  for (let i=0;i<G.maxHealth;i++) drawHeart(230+i*22, 22, i < G.health);
+  const inf = LEVEL_INFO[G.level];
+  txt(`LV${G.level} · ${inf.name}`, W-16, 25, 18, "#b78be0", "right");
+  if (extra) txt(extra, W/2+60, 25, 16, "#8fe3ff", "center");
+}
+
+/* =====================================================================
+   LEVEL 1 — THE HOUSE (side-scrolling platformer)
+   ===================================================================== */
+const GROUND = 540;
+const L1 = {
+  reset(){
+    this.px=50; this.py=GROUND; this.vy=0; this.onGround=true; this.duck=false;
+    this.walkT=0; this.facing=1;
+    this.tenderizers=[]; this.records=[]; this.pickups=[];
+    this.tT=1.4; this.rT=2.0; this.pT=1.0; this.jillArm=0; this.tauntT=3;
+  },
+  playerBox(){
+    const h = this.duck?34:62;
+    return {x:this.px-13, y:this.py-h, w:26, h};
+  },
+  update(dt){
+    // --- movement ---
+    this.duck = !!keys.ArrowDown && this.onGround;
+    const spd = this.duck? 60 : 190;
+    let mv=0;
+    if (keys.ArrowLeft)  { mv=-1; this.facing=-1; }
+    if (keys.ArrowRight) { mv= 1; this.facing= 1; }
+    this.px = clamp(this.px + mv*spd*dt, 14, 886);
+    this.walkT = mv? this.walkT+dt : 0;
+    if (keys.ArrowUp && this.onGround && !this.duck){ this.vy=-560; this.onGround=false; }
+    this.vy += 1500*dt; this.py += this.vy*dt;
+    if (this.py >= GROUND){ this.py=GROUND; this.vy=0; this.onGround=true; }
+
+    const box = this.playerBox();
+
+    // --- Jill throws tenderizers at chest height ---
+    this.jillArm = Math.max(0, this.jillArm - dt*4);
+    this.tT -= dt;
+    if (this.tT <= 0){
+      this.tT = rnd(1.1, 1.9); this.jillArm = 1;
+      this.tenderizers.push({x:742, y:GROUND-48, vx:-rnd(230,330), rot:0});
+    }
+    for (let i=this.tenderizers.length-1;i>=0;i--){
+      const t=this.tenderizers[i]; t.x+=t.vx*dt; t.rot+=12*dt;
+      if (t.x < -40){ this.tenderizers.splice(i,1); continue; }
+      if (aabb(box,{x:t.x-14,y:t.y-7,w:28,h:14})){
+        if (hurt("TENDERIZED!", t.x, t.y-30)) this.tenderizers.splice(i,1);
+      }
+    }
+    this.tauntT -= dt;
+    if (this.tauntT<=0){ this.tauntT=rnd(4,7);
+      popup(pick(['"WHERE ARE YOU GOING?!"','"THE LAWN, JMACK!"','"IT\'S TACO NIGHT!"']), 730, 380, "#ffb0c8", 14); }
+
+    // --- rolling Harry Styles vinyl ---
+    this.rT -= dt;
+    if (this.rT <= 0){
+      this.rT = rnd(1.8, 3.2);
+      this.records.push({x:920, y:GROUND-16, vx:-rnd(150,230), rot:0});
+    }
+    for (let i=this.records.length-1;i>=0;i--){
+      const r=this.records[i]; r.x+=r.vx*dt; r.rot+=r.vx*dt*0.06;
+      if (r.x < -40){ this.records.splice(i,1); continue; }
+      if (aabb(box,{x:r.x-15,y:r.y-15,w:30,h:30})){
+        if (hurt("STYLED ON!", r.x, r.y-30)) this.records.splice(i,1);
+      }
+    }
+
+    // --- snack pickups ---
+    this.pT -= dt;
+    if (this.pT <= 0 && this.pickups.length < 3){
+      this.pT = rnd(2,4);
+      this.pickups.push({x:rnd(150,650), y:rnd(GROUND-160,GROUND-40),
+                         kind:Math.random()<0.4?"egg":"fish", life:7, bob:rnd(0,6)});
+    }
+    for (let i=this.pickups.length-1;i>=0;i--){
+      const p=this.pickups[i]; p.life-=dt;
+      if (p.life<=0){ this.pickups.splice(i,1); continue; }
+      if (aabb(box,{x:p.x-11,y:p.y-9+Math.sin(G.time*3+p.bob)*5,w:22,h:18})){
+        if (p.kind==="egg"){
+          if (G.health<G.maxHealth){ G.health++; popup("+1 HP SCOTCH EGG", p.x, p.y-20, "#7dffa1",15); Audio.sfx("pickup"); }
+          else addScore(50,"SCOTCH EGG",p.x,p.y-20);
+        } else addScore(75,"GOLDFISH",p.x,p.y-20);
+        this.pickups.splice(i,1);
+      }
+    }
+
+    // --- exit door ---
+    if (this.px > 856) levelComplete();
+  },
+  draw(){
+    // room
+    ctx.fillStyle="#3a2c3f"; ctx.fillRect(0,HUD_H,W,H-HUD_H);            // wallpaper
+    ctx.fillStyle="#48364e";
+    for (let x=0;x<W;x+=60) ctx.fillRect(x,HUD_H,2,GROUND-HUD_H);        // stripes
+    ctx.fillStyle="#5c4a33"; ctx.fillRect(0,GROUND,W,H-GROUND);          // floor
+    ctx.fillStyle="#4d3d2a";
+    for (let x=0;x<W;x+=90) ctx.fillRect(x,GROUND,45,H-GROUND);
+    // framed gold record (decor)
+    ctx.fillStyle="#2a1f2e"; ctx.fillRect(110,140,90,90);
+    ctx.fillStyle="#d4af37"; ctx.beginPath(); ctx.arc(155,185,30,0,7); ctx.fill();
+    ctx.fillStyle="#2a1f2e"; ctx.beginPath(); ctx.arc(155,185,6,0,7); ctx.fill();
+    txt("SATURN DOWN — 45 COPIES SOLD", 155, 245, 9, "#9a8aa8");
+    // couch
+    ctx.fillStyle="#6e2f3a"; rr(320,GROUND-70,180,70,12); ctx.fill();
+    ctx.fillStyle="#84394a"; rr(330,GROUND-95,160,40,10); ctx.fill();
+    // exit door
+    ctx.fillStyle="#7a5a2e"; ctx.fillRect(842,GROUND-150,52,150);
+    ctx.fillStyle="#5c431f"; ctx.fillRect(848,GROUND-142,40,142);
+    ctx.fillStyle="#ffd24a"; ctx.beginPath(); ctx.arc(856,GROUND-72,4,0,7); ctx.fill();
+    txt("EXIT", 868, GROUND-165, 15, "#7dffa1");
+    txt("→", 868, GROUND-185+Math.sin(G.time*4)*4, 18, "#7dffa1");
+
+    // Jill — apron, oven mitt, fury
+    const jx=760, jThrow=this.jillArm;
+    ctx.save(); ctx.translate(jx,GROUND);
+    ctx.fillStyle="#33415c"; ctx.fillRect(-11,-46,22,24);                 // dress
+    ctx.fillStyle="#e8e2d0"; ctx.fillRect(-8,-40,16,16);                  // apron
+    ctx.fillStyle="#1a1a1f"; ctx.fillRect(-9,-22,7,22); ctx.fillRect(2,-22,7,22);
+    ctx.fillStyle="#e0b088"; ctx.beginPath(); ctx.arc(0,-56,9,0,7); ctx.fill();
+    ctx.fillStyle="#8a5a2a"; ctx.beginPath(); ctx.arc(0,-60,9,Math.PI,Math.PI*2); ctx.fill();
+    ctx.fillRect(6,-60,4,12);                                             // ponytail
+    ctx.fillStyle="#000"; ctx.fillRect(-5,-58,2,2);                       // angry eye
+    ctx.strokeStyle="#000"; ctx.beginPath(); ctx.moveTo(-7,-61); ctx.lineTo(-2,-59); ctx.stroke();
+    ctx.strokeStyle="#e0b088"; ctx.lineWidth=5; ctx.beginPath();          // throwing arm
+    ctx.moveTo(-4,-42); ctx.lineTo(-18, -42 - jThrow*16); ctx.stroke(); ctx.lineWidth=1;
+    ctx.restore();
+    txt("JILL", jx, GROUND-84, 11, "#ffb0c8");
+
+    // tenderizers (spinning hammers)
+    for (const t of this.tenderizers){
+      ctx.save(); ctx.translate(t.x,t.y); ctx.rotate(t.rot);
+      ctx.fillStyle="#8a6a3a"; ctx.fillRect(-13,-2,18,4);                 // handle
+      ctx.fillStyle="#c8ccd4"; ctx.fillRect(3,-7,12,14);                  // head
+      ctx.fillStyle="#9aa0aa";
+      for (let gx=5; gx<14; gx+=4) for (let gy=-5; gy<6; gy+=4) ctx.fillRect(gx,gy,2,2);
+      ctx.restore();
+    }
+    // vinyl records
+    for (const r of this.records){
+      ctx.save(); ctx.translate(r.x,r.y); ctx.rotate(r.rot);
+      ctx.fillStyle="#111"; ctx.beginPath(); ctx.arc(0,0,15,0,7); ctx.fill();
+      ctx.strokeStyle="#333"; ctx.beginPath(); ctx.arc(0,0,10,0,7); ctx.stroke();
+      ctx.fillStyle="#ff5aa0"; ctx.beginPath(); ctx.arc(0,0,5,0,7); ctx.fill();
+      ctx.fillStyle="#fff"; ctx.fillRect(-1,-1,2,2);
+      ctx.restore();
+      txt("HS", r.x, r.y-22, 9, "#ff9ac0");
+    }
+    // pickups
+    for (const p of this.pickups){
+      const y = p.y + Math.sin(G.time*3+p.bob)*5;
+      ctx.globalAlpha = p.life<1.5 ? (G.time*8|0)%2 : 1;
+      if (p.kind==="egg"){
+        ctx.fillStyle="#a8743a"; ctx.beginPath(); ctx.ellipse(p.x,y,11,9,0,0,7); ctx.fill();
+        ctx.fillStyle="#f0e0b0"; ctx.beginPath(); ctx.ellipse(p.x,y,6,5,0,0,7); ctx.fill();
+        ctx.fillStyle="#ffcf3a"; ctx.beginPath(); ctx.arc(p.x,y,2.6,0,7); ctx.fill();
+      } else {
+        ctx.fillStyle="#ff9a2a"; ctx.beginPath(); ctx.ellipse(p.x,y,9,6,0,0,7); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(p.x+8,y); ctx.lineTo(p.x+14,y-5); ctx.lineTo(p.x+14,y+5); ctx.closePath(); ctx.fill();
+        ctx.fillStyle="#000"; ctx.fillRect(p.x-5,y-2,2,2);
+        ctx.strokeStyle="#d87a1a"; ctx.beginPath(); ctx.arc(p.x-1,y+1,3,0,Math.PI*0.8); ctx.stroke();
+      }
+      ctx.globalAlpha=1;
+    }
+    drawJmackSide(this.px, this.py, this.duck?34:62, this.walkT, this.duck, this.facing);
+  },
+  hudExtra(){ return "GET TO THE DOOR →"; }
+};
+
+/* =====================================================================
+   LEVEL 2 — THE COMMUTE (top-down vertical scroller)
+   ===================================================================== */
+const L2 = {
+  reset(){
+    this.px=W/2; this.scroll=0;
+    this.dist=0; this.goal=2300; this.timeLeft=45;
+    this.cars=[]; this.spawnT=0.5; this.slowT=0;
+  },
+  update(dt){
+    this.timeLeft -= dt;
+    if (this.timeLeft <= 0){ G.health=0; G.state="dead"; G.deathMsg="MISSED THE GIG"; return; }
+
+    // steering
+    let mv=0;
+    if (keys.ArrowLeft) mv=-1; if (keys.ArrowRight) mv=1;
+    this.px = clamp(this.px + mv*320*dt, 218, 682);
+
+    // forward progress (crashes sap momentum)
+    this.slowT = Math.max(0, this.slowT - dt);
+    const rate = this.slowT>0 ? 35 : 77.5;   // forward speed +25%
+    this.dist += rate*dt;
+    this.scroll = (this.scroll + (this.slowT>0?175:350)*dt) % 60;
+    if (this.dist >= this.goal){ levelComplete(); return; }
+
+    // spawn traffic
+    this.spawnT -= dt;
+    if (this.spawnT <= 0){
+      this.spawnT = rnd(0.65, 1.05);
+      const roll = Math.random();
+      if (roll < 0.225){       // police cruiser — weaves toward you (spawn rate cut 25%)
+        this.cars.push({kind:"cop", x:rnd(240,660), y:HUD_H-70, vy:110, t:rnd(0,6)});
+      } else if (roll < 0.75){ // MDX / minivan — slow, drifty
+        this.cars.push({kind:Math.random()<0.5?"mdx":"van", x:rnd(240,660), y:HUD_H-70,
+                        vy:rnd(160,200), vx:rnd(-40,40), wT:rnd(0.5,1.5)});
+      } else {                 // Tesla — warps up from behind
+        this.cars.push({kind:"tesla", x:rnd(240,660), y:H+60, vy:-345}); // 25% slower than original -460
+      }
+    }
+    const pbox = {x:this.px-17, y:452, w:34, h:56};
+    for (let i=this.cars.length-1;i>=0;i--){
+      const c=this.cars[i];
+      if (c.kind==="cop"){ c.t+=dt; c.x += Math.sign(this.px-c.x)*90*dt + Math.sin(c.t*5)*40*dt; }
+      if (c.kind==="mdx"||c.kind==="van"){
+        c.wT-=dt; if (c.wT<=0){ c.wT=rnd(0.5,1.5); c.vx=rnd(-55,55); }
+        c.x = clamp(c.x + c.vx*dt, 225, 675);
+      }
+      c.y += c.vy*dt;
+      if (c.y > H+90 || c.y < -120){ this.cars.splice(i,1); continue; }
+      if (aabb(pbox, {x:c.x-16, y:c.y-28, w:32, h:56})){
+        const names={cop:"BUSTED-ISH!", mdx:"MDX'D!", van:"MINIVAN'D!", tesla:"AUTOPILOTED!"};
+        if (hurt(names[c.kind], c.x, c.y-40)){ this.cars.splice(i,1); this.slowT=1.2; }
+      }
+    }
+  },
+  drawCar(x,y,body,roof,kind){
+    ctx.save(); ctx.translate(x,y);
+    ctx.fillStyle=body; rr(-16,-28,32,56,7); ctx.fill();
+    ctx.fillStyle=roof; rr(-12,-12,24,26,5); ctx.fill();
+    ctx.fillStyle="#0c1420";
+    rr(-12,-24,24,9,3); ctx.fill(); rr(-12,17,24,8,3); ctx.fill();     // glass
+    if (kind==="cop"){
+      const on = (G.time*6|0)%2===0;
+      ctx.fillStyle= on ? "#ff3a3a" : "#3a6aff"; ctx.fillRect(-10,-4,9,7);
+      ctx.fillStyle= on ? "#3a6aff" : "#ff3a3a"; ctx.fillRect(1,-4,9,7);
+    }
+    if (kind==="van"){ ctx.fillStyle="#fff"; // stick-figure family sticker
+      ctx.fillRect(-8,6,2,5); ctx.fillRect(-4,6,2,5); ctx.fillRect(0,7,2,4); ctx.fillRect(4,8,2,3); }
+    if (kind==="tesla"){ ctx.fillStyle="#e8e8e8"; ctx.fillRect(-4,-27,8,3); }
+    ctx.restore();
+  },
+  draw(){
+    // grass + road
+    ctx.fillStyle="#14301a"; ctx.fillRect(0,HUD_H,W,H-HUD_H);
+    ctx.fillStyle="#262a31"; ctx.fillRect(200,HUD_H,500,H-HUD_H);
+    ctx.fillStyle="#ffd24a"; ctx.fillRect(200,HUD_H,6,H-HUD_H); ctx.fillRect(694,HUD_H,6,H-HUD_H);
+    ctx.fillStyle="#cfd4dc";
+    for (let ly=1; ly<4; ly++)
+      for (let y=HUD_H-60+this.scroll; y<H; y+=60)
+        ctx.fillRect(200+ly*125-2, y, 4, 30);
+
+    // venue slides in near the finish
+    const near = this.goal - this.dist;
+    if (near < 260){
+      const vy = HUD_H + (260-near) - 210;
+      ctx.fillStyle="#3a2a4e"; ctx.fillRect(250,vy,400,120);
+      ctx.fillStyle="#17081f"; ctx.fillRect(400,vy+70,100,50);
+      txt("THE VENUE", 450, vy+40, 30, "#ff5aa0");
+      txt("TONIGHT: SATURN DOWN", 450, vy+95, 13, "#ffd24a");
+    }
+    for (const c of this.cars){
+      const cols={cop:["#e8e8f0","#2a2a30"], mdx:["#7a8794","#5a6470"],
+                  van:["#8a6f9e","#6a5480"], tesla:["#d02a3a","#8a1a26"]}[c.kind];
+      this.drawCar(c.x,c.y,cols[0],cols[1],c.kind);
+    }
+    // Jmack's beloved beater
+    this.drawCar(this.px,480,"#c8a23a","#8a6f22","player");
+    ctx.save(); ctx.translate(this.px,480); // hair visible through sunroof
+    ctx.fillStyle="#241a12"; ctx.beginPath(); ctx.arc(0,0,6,0,7); ctx.fill(); ctx.restore();
+
+    // progress bar (right shoulder)
+    ctx.fillStyle="#0d0512"; rr(860,80,22,460,10); ctx.fill();
+    const p = this.dist/this.goal;
+    ctx.fillStyle="#7dffa1"; rr(863,83+(454-454*p),16,454*p,8); ctx.fill();
+    txt("🏁",871,70,14,"#fff"); txt("HOME",871,556,9,"#9a8aa8");
+  },
+  hudExtra(){ return `⏱ ${Math.ceil(this.timeLeft)}s TO SHOWTIME`; }
+};
+
+/* =====================================================================
+   LEVEL 3 — BACKSTAGE (top-down maze / dodger)
+   ===================================================================== */
+const L3 = {
+  reset(){
+    this.px=W/2; this.py=560;
+    // walls: border with a stage-door gap up top, plus amps & road cases
+    this.gap={x:390, w:120};
+    this.walls=[
+      {x:0,y:HUD_H,w:W,h:26, gap:true},                       // top (gap carved in draw/collide)
+      {x:0,y:H-14,w:W,h:14},{x:0,y:HUD_H,w:14,h:H},{x:W-14,y:HUD_H,w:14,h:H},
+      {x:110,y:150,w:150,h:56},{x:640,y:150,w:150,h:56},      // amp stacks
+      {x:240,y:300,w:110,h:70},{x:550,y:300,w:110,h:70},      // road cases
+      {x:400,y:420,w:100,h:56},                               // catering table
+    ];
+    this.invertT=0;
+    this.mel={x:80,y:520,fT:2}; this.bubbles=[];
+    this.wel={x:780,y:440,tx:600,ty:300,dT:2}; this.shrooms=[];
+    this.head={x:340,y:96,dir:1};
+  },
+  collideWall(box){
+    for (const wl of this.walls){
+      if (wl.gap){ // top wall minus the gap
+        const left={x:0,y:wl.y,w:this.gap.x,h:wl.h};
+        const right={x:this.gap.x+this.gap.w,y:wl.y,w:W-this.gap.x-this.gap.w,h:wl.h};
+        if (aabb(box,left)||aabb(box,right)) return true;
+      } else if (aabb(box,wl)) return true;
+    }
+    return false;
+  },
+  moveActor(a, dx, dy, hw, hh){
+    let box={x:a.x+dx-hw, y:a.y-hh, w:hw*2, h:hh*2};
+    if (!this.collideWall(box)) a.x+=dx;
+    box={x:a.x-hw, y:a.y+dy-hh, w:hw*2, h:hh*2};
+    if (!this.collideWall(box)) a.y+=dy;
+  },
+  update(dt){
+    this.invertT = Math.max(0, this.invertT - dt);
+    const inv = this.invertT>0 ? -1 : 1;
+    let dx=0, dy=0;
+    if (keys.ArrowLeft) dx-=1; if (keys.ArrowRight) dx+=1;
+    if (keys.ArrowUp)   dy-=1; if (keys.ArrowDown)  dy+=1;
+    const len=Math.hypot(dx,dy)||1;
+    this.moveActor(this, inv*dx/len*230*dt, inv*dy/len*230*dt, 12, 12);
+    this.px=this.x??this.px; // (moveActor mutates x/y; alias below)
+    const pbox={x:this.px-12,y:this.py-12,w:24,h:24};
+
+    // --- Melanie: slow heat-seeking + texting hard ---
+    const m=this.mel;
+    const ang=Math.atan2(this.py-m.y, this.px-m.x);
+    this.moveActor(m, Math.cos(ang)*72*dt, Math.sin(ang)*72*dt, 11, 11);
+    m.fT-=dt;
+    if (m.fT<=0){
+      m.fT=rnd(1.7,2.6);
+      const texts=["u up?","did u feel that?","my aura is LOUD today","mercury says hi",
+                   "we should talk (about nothing)","i dreamed abt yr hair","??!?","new moon new me"];
+      const a2=Math.atan2(this.py-m.y, this.px-m.x);
+      this.bubbles.push({x:m.x,y:m.y-16,vx:Math.cos(a2)*175,vy:Math.sin(a2)*175,text:pick(texts)});
+    }
+    if (aabb(pbox,{x:m.x-11,y:m.y-11,w:22,h:22})) hurt("SMOTHERED!", this.px, this.py-24);
+    for (let i=this.bubbles.length-1;i>=0;i--){
+      const b=this.bubbles[i]; b.x+=b.vx*dt; b.y+=b.vy*dt;
+      const bw=Math.max(60, b.text.length*6.4), bb={x:b.x-bw/2,y:b.y-12,w:bw,h:24};
+      if (b.x<-80||b.x>W+80||b.y<HUD_H-30||b.y>H+30){ this.bubbles.splice(i,1); continue; }
+      if (aabb(pbox,bb)){ if (hurt("TEXT-BLASTED!", b.x, b.y-20)) this.bubbles.splice(i,1); }
+    }
+
+    // --- Welbuilt: wanders, drops mushrooms ---
+    const wb=this.wel;
+    const d=Math.hypot(wb.tx-wb.x, wb.ty-wb.y);
+    if (d < 12){ wb.tx=rnd(60,840); wb.ty=rnd(120,540); }
+    else this.moveActor(wb,(wb.tx-wb.x)/d*88*dt,(wb.ty-wb.y)/d*88*dt,11,11);
+    wb.dT-=dt;
+    if (wb.dT<=0 && this.shrooms.length<7){ wb.dT=rnd(2,3.4); this.shrooms.push({x:wb.x,y:wb.y+16}); }
+    for (let i=this.shrooms.length-1;i>=0;i--){
+      const s=this.shrooms[i];
+      if (aabb(pbox,{x:s.x-8,y:s.y-8,w:16,h:16})){
+        this.shrooms.splice(i,1); this.invertT=5; Audio.sfx("shroom");
+        popup("WHOA. CONTROLS = BACKWARDS", this.px, this.py-26, "#d98aff", 15);
+      }
+    }
+
+    // --- The Head: paces in front of the stage door ---
+    const hd=this.head;
+    hd.x += hd.dir*140*dt;
+    if (hd.x<this.gap.x-60){hd.x=this.gap.x-60; hd.dir=1;}
+    if (hd.x>this.gap.x+this.gap.w+60){hd.x=this.gap.x+this.gap.w+60; hd.dir=-1;}
+    if (aabb(pbox,{x:hd.x-16,y:hd.y-20,w:32,h:40})){
+      if (hurt('"NOT YET, KID."', hd.x, hd.y-34)) this.py=Math.min(this.py+70, 560);
+    }
+
+    // --- reach the stage door ---
+    if (this.py < 92 && this.px>this.gap.x && this.px<this.gap.x+this.gap.w) levelComplete();
+  },
+  draw(){
+    // concrete floor with tape markings
+    ctx.fillStyle="#2c2733"; ctx.fillRect(0,HUD_H,W,H-HUD_H);
+    ctx.strokeStyle="#3c3546";
+    for (let y=HUD_H+40;y<H;y+=48){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+    ctx.strokeStyle="#c8b23a"; ctx.setLineDash([14,10]);
+    ctx.beginPath(); ctx.moveTo(this.gap.x+this.gap.w/2, 560); ctx.lineTo(this.gap.x+this.gap.w/2, 100); ctx.stroke();
+    ctx.setLineDash([]);
+    // walls / props
+    for (const wl of this.walls){
+      if (wl.gap){
+        ctx.fillStyle="#17121f";
+        ctx.fillRect(0,wl.y,this.gap.x,wl.h);
+        ctx.fillRect(this.gap.x+this.gap.w,wl.y,W-this.gap.x-this.gap.w,wl.h);
+        // glowing stage door
+        const gl=Math.sin(G.time*5)*0.25+0.75;
+        ctx.fillStyle=`rgba(255,90,160,${gl})`;
+        ctx.fillRect(this.gap.x,wl.y,this.gap.w,wl.h);
+        txt("STAGE ➜ GO!", this.gap.x+this.gap.w/2, wl.y+13, 14, "#17081f");
+      } else if (wl.h>30 && wl.w>90 && wl.y>100){ // props styled as gear
+        ctx.fillStyle="#1c1724"; ctx.fillRect(wl.x,wl.y,wl.w,wl.h);
+        ctx.fillStyle="#3a3346"; ctx.fillRect(wl.x+4,wl.y+4,wl.w-8,wl.h-8);
+        ctx.fillStyle="#151020";
+        ctx.beginPath(); ctx.arc(wl.x+wl.w*0.3,wl.y+wl.h/2,Math.min(16,wl.h/3),0,7); ctx.fill();
+        ctx.beginPath(); ctx.arc(wl.x+wl.w*0.7,wl.y+wl.h/2,Math.min(16,wl.h/3),0,7); ctx.fill();
+      } else { ctx.fillStyle="#17121f"; ctx.fillRect(wl.x,wl.y,wl.w,wl.h); }
+    }
+    txt("CATERING", 450, 448+22, 9, "#8a7aa0");
+
+    // mushrooms
+    for (const s of this.shrooms){
+      ctx.fillStyle="#e8e2d0"; ctx.fillRect(s.x-3,s.y,6,8);
+      ctx.fillStyle="#d43a4a"; ctx.beginPath(); ctx.arc(s.x,s.y,8,Math.PI,0); ctx.fill();
+      ctx.fillStyle="#fff";
+      ctx.beginPath(); ctx.arc(s.x-3,s.y-4,1.8,0,7); ctx.fill();
+      ctx.beginPath(); ctx.arc(s.x+3,s.y-3,1.5,0,7); ctx.fill();
+    }
+    // Melanie — blonde, deeply sincere
+    const m=this.mel;
+    ctx.fillStyle="#d98ab0"; ctx.beginPath(); ctx.ellipse(m.x,m.y+3,12,9,0,0,7); ctx.fill();
+    ctx.fillStyle="#f0d060"; ctx.beginPath(); ctx.arc(m.x,m.y-3,9,0,7); ctx.fill();
+    ctx.fillStyle="#e0b088"; ctx.beginPath(); ctx.arc(m.x,m.y-5,4,0,7); ctx.fill();
+    txt("MELANIE", m.x, m.y-22, 10, "#ffb0c8");
+    // text bubbles
+    for (const b of this.bubbles){
+      const bw=Math.max(60,b.text.length*6.4);
+      ctx.fillStyle="#eef3ff"; rr(b.x-bw/2,b.y-12,bw,24,10); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(b.x-6,b.y+10); ctx.lineTo(b.x-14,b.y+20); ctx.lineTo(b.x+2,b.y+11);
+      ctx.closePath(); ctx.fill();
+      txt(b.text, b.x, b.y+1, 10, "#2a3a5c", "center", "Courier New");
+    }
+    // Welbuilt — bandana, sticks, elsewhere mentally
+    const wb=this.wel;
+    ctx.fillStyle="#3a5c3f"; ctx.beginPath(); ctx.ellipse(wb.x,wb.y+3,12,9,0,0,7); ctx.fill();
+    ctx.fillStyle="#5a4632"; ctx.beginPath(); ctx.arc(wb.x,wb.y-3,9,0,7); ctx.fill();
+    ctx.fillStyle="#d43a4a"; ctx.fillRect(wb.x-9,wb.y-9,18,5);           // bandana
+    ctx.strokeStyle="#d8c8a0"; ctx.lineWidth=2;
+    const tw=Math.sin(G.time*9)*5;
+    ctx.beginPath(); ctx.moveTo(wb.x-10,wb.y+4); ctx.lineTo(wb.x-18,wb.y-4+tw); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(wb.x+10,wb.y+4); ctx.lineTo(wb.x+18,wb.y-4-tw); ctx.stroke();
+    ctx.lineWidth=1;
+    txt("WELBUILT", wb.x, wb.y-22, 10, "#a1ffb0");
+    // The Head — 70% cranium, 30% menace
+    const hd=this.head;
+    ctx.fillStyle="#4a4a52"; ctx.fillRect(hd.x-13,hd.y,26,20);           // tiny suit
+    ctx.fillStyle="#e0b088"; ctx.beginPath(); ctx.arc(hd.x,hd.y-8,17,0,7); ctx.fill(); // THE head
+    ctx.fillStyle="#111"; rr(hd.x-13,hd.y-12,26,7,3); ctx.fill();        // shades
+    ctx.strokeStyle="#111"; ctx.beginPath(); ctx.moveTo(hd.x-6,hd.y+1); ctx.lineTo(hd.x+6,hd.y+1); ctx.stroke();
+    txt("THE HEAD", hd.x, hd.y-34, 10, "#ffd24a");
+
+    // Jmack (inverted trip = purple wobble aura)
+    if (this.invertT>0){
+      ctx.strokeStyle=`rgba(217,138,255,${0.4+Math.sin(G.time*10)*0.3})`;
+      ctx.lineWidth=3; ctx.beginPath();
+      ctx.arc(this.px,this.py,18+Math.sin(G.time*7)*3,0,7); ctx.stroke(); ctx.lineWidth=1;
+    }
+    drawJmackTop(this.px,this.py, this.invertT>0?1.4:0);
+  },
+  hudExtra(){ return this.invertT>0 ? `🍄 INVERTED ${this.invertT.toFixed(1)}s` : "REACH THE STAGE DOOR ↑"; }
+};
+// L3 uses moveActor on itself — alias x/y onto px/py:
+Object.defineProperty(L3,"x",{get(){return this.px}, set(v){this.px=v}});
+Object.defineProperty(L3,"y",{get(){return this.py}, set(v){this.py=v}});
+
+/* =====================================================================
+   LEVEL 4 — THE STAGE (survive the set)
+   ===================================================================== */
+const L4 = {
+  reset(){
+    this.px=W/2; this.timeLeft=30;
+    this.projs=[]; this.stains=[];
+    this.joelT=0.8; this.combsT=1.4; this.swagT=0;
+  },
+  throwAt(fromX, fromY){
+    if (Math.random()<0.65){ // tomato
+      const a=Math.atan2(330-fromY, this.px+rnd(-60,60)-fromX);
+      const sp=rnd(240,330);
+      this.projs.push({kind:"tom", x:fromX,y:fromY, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp});
+    } else {                 // a weaponized BOO
+      const a=Math.atan2(330-fromY, this.px-fromX);
+      this.projs.push({kind:"boo", x:fromX,y:fromY, vx:Math.cos(a)*400, vy:Math.sin(a)*400,
+                       word:pick(["BOO!","BOOO!","REFUND!","SELLOUT!","BOO²"])});
+    }
+  },
+  update(dt){
+    this.timeLeft-=dt;
+    if (this.timeLeft<=0){ levelComplete(); return; }
+    let mv=0;
+    if (keys.ArrowLeft) mv=-1; if (keys.ArrowRight) mv=1;
+    this.px=clamp(this.px+mv*330*dt, 180, 720);
+    this.swagT+=dt;
+
+    // intervals stretched again → throw rate now 25% + a further 15% lower than original
+    this.joelT-=dt;  if (this.joelT<=0){ this.joelT=rnd(0.86,1.49); this.throwAt(300,520); }
+    this.combsT-=dt; if (this.combsT<=0){ this.combsT=rnd(0.86,1.49); this.throwAt(600,520); }
+
+    const pbox={x:this.px-14, y:330-62, w:28, h:62};
+    for (let i=this.projs.length-1;i>=0;i--){
+      const p=this.projs[i]; p.x+=p.vx*dt; p.y+=p.vy*dt;
+      if (p.y<HUD_H-20||p.x<-60||p.x>W+60){ this.projs.splice(i,1); continue; }
+      const hb = p.kind==="tom" ? {x:p.x-8,y:p.y-8,w:16,h:16} : {x:p.x-26,y:p.y-10,w:52,h:20};
+      if (aabb(pbox,hb)){
+        const msg = p.kind==="tom" ? "SPLAT!" : "EMOTIONAL DAMAGE!";
+        if (hurt(msg,p.x,p.y-20)){
+          if (p.kind==="tom") this.stains.push({x:p.x,y:p.y,r:rnd(8,14)});
+          this.projs.splice(i,1);
+        }
+      } else if (p.kind==="tom" && p.y<300 && Math.abs(p.vy)<999 && p.y<260){
+        // tomatoes that fly past splat on the backdrop
+        this.stains.push({x:p.x,y:p.y,r:rnd(6,11)}); this.projs.splice(i,1);
+      }
+    }
+    if (this.stains.length>24) this.stains.splice(0,this.stains.length-24);
+  },
+  draw(){
+    // backdrop + sweeping lights
+    ctx.fillStyle="#120a1c"; ctx.fillRect(0,HUD_H,W,H-HUD_H);
+    for (let i=0;i<3;i++){
+      const a=Math.sin(G.time*1.3+i*2.1)*0.7;
+      ctx.save(); ctx.translate(150+i*300, HUD_H+8); ctx.rotate(a);
+      const grad=ctx.createLinearGradient(0,0,0,420);
+      const col=["255,90,160","90,160,255","255,210,74"][i];
+      grad.addColorStop(0,`rgba(${col},0.5)`); grad.addColorStop(1,`rgba(${col},0)`);
+      ctx.fillStyle=grad;
+      ctx.beginPath(); ctx.moveTo(-8,0); ctx.lineTo(8,0); ctx.lineTo(90,420); ctx.lineTo(-90,420);
+      ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+    txt("SATURN DOWN", W/2, 130, 52, "rgba(255,90,160,0.5)");
+    // tomato history
+    for (const s of this.stains){
+      ctx.fillStyle="rgba(200,40,40,0.55)";
+      ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,7); ctx.fill();
+      ctx.beginPath(); ctx.arc(s.x+s.r*0.7,s.y+s.r*0.5,s.r*0.4,0,7); ctx.fill();
+    }
+    // stage floor
+    ctx.fillStyle="#4a3423"; ctx.fillRect(100,330,700,90);
+    ctx.fillStyle="#3a2919"; ctx.fillRect(100,330,700,10);
+    // amps + mic
+    ctx.fillStyle="#1c1724"; ctx.fillRect(120,240,70,90); ctx.fillRect(710,240,70,90);
+    ctx.fillStyle="#151020";
+    ctx.beginPath(); ctx.arc(155,285,22,0,7); ctx.fill();
+    ctx.beginPath(); ctx.arc(745,285,22,0,7); ctx.fill();
+    ctx.strokeStyle="#9aa0aa"; ctx.beginPath();
+    ctx.moveTo(W/2+40,330); ctx.lineTo(W/2+40,262); ctx.stroke();
+    ctx.fillStyle="#333"; ctx.beginPath(); ctx.arc(W/2+40,258,5,0,7); ctx.fill();
+
+    // Jmack, performing under fire
+    drawJmackSide(this.px, 330, 62, this.swagT*(keys.ArrowLeft||keys.ArrowRight?1:0.4), false, 1);
+
+    // crowd rows
+    for (let row=0; row<3; row++){
+      const y=470+row*40;
+      for (let x=80; x<W-40; x+=52){
+        const bob=Math.sin(G.time*4+x*0.3+row)*4;
+        ctx.fillStyle=["#3a3346","#463a52","#2f2a3c"][row];
+        ctx.beginPath(); ctx.arc(x, y+bob, 16,0,7); ctx.fill();
+      }
+    }
+    // Joel & Combs, front row, arms mid-tantrum
+    const drawHater=(x,name,shirt)=>{
+      ctx.fillStyle=shirt; ctx.beginPath(); ctx.arc(x,505,22,0,7); ctx.fill();
+      ctx.fillStyle="#e0b088"; ctx.beginPath(); ctx.arc(x,486,13,0,7); ctx.fill();
+      ctx.fillStyle="#000"; ctx.fillRect(x-7,483,4,3); ctx.fillRect(x+3,483,4,3);
+      ctx.strokeStyle="#000"; ctx.beginPath(); ctx.arc(x,495,5,Math.PI*1.15,Math.PI*1.85); ctx.stroke();
+      ctx.strokeStyle="#e0b088"; ctx.lineWidth=5;
+      const wave=Math.sin(G.time*10+x)*10;
+      ctx.beginPath(); ctx.moveTo(x-16,505); ctx.lineTo(x-30,478+wave); ctx.stroke(); ctx.lineWidth=1;
+      txt(name, x, 532, 11, "#ff9a6a");
+    };
+    drawHater(300,"JOEL","#6a2a2a"); drawHater(600,"COMBS","#2a4a6a");
+
+    // incoming projectiles
+    for (const p of this.projs){
+      if (p.kind==="tom"){
+        ctx.fillStyle="#d43a3a"; ctx.beginPath(); ctx.arc(p.x,p.y,8,0,7); ctx.fill();
+        ctx.fillStyle="#3a7a3a"; ctx.fillRect(p.x-2,p.y-11,4,5);
+      } else {
+        txt(p.word, p.x, p.y, 19, "#ff7a4a");
+      }
+    }
+    // survival timer bar
+    ctx.fillStyle="#0d0512"; rr(W/2-160, 62, 320, 14, 7); ctx.fill();
+    ctx.fillStyle="#ff5aa0"; rr(W/2-157, 65, 314*(this.timeLeft/30), 8, 4); ctx.fill();
+  },
+  hudExtra(){ return `SURVIVE ${Math.ceil(this.timeLeft)}s`; }
+};
+
+const LEVELS = {1:L1, 2:L2, 3:L3, 4:L4};
+
+/* ---------------------------------------------------------------------
+   SCREENS (menu / intro / dead / won)
+--------------------------------------------------------------------- */
+function drawMenu(){
+  ctx.fillStyle="#0b0710"; ctx.fillRect(0,0,W,H);
+  // slow saturn descending
+  const sy = 180 + Math.sin(G.time*0.8)*10;
+  ctx.save(); ctx.translate(W/2, sy);
+  ctx.fillStyle="#d8a35a"; ctx.beginPath(); ctx.arc(0,0,54,0,7); ctx.fill();
+  ctx.fillStyle="#b8843a"; ctx.beginPath(); ctx.arc(-14,-10,14,0,7); ctx.fill();
+  ctx.strokeStyle="#e8ddc8"; ctx.lineWidth=7;
+  ctx.save(); ctx.rotate(-0.35); ctx.beginPath(); ctx.ellipse(0,0,95,26,0,0,7); ctx.stroke(); ctx.restore();
+  ctx.lineWidth=1; ctx.restore();
+  for (let i=0;i<40;i++){ // starfield
+    ctx.fillStyle=`rgba(255,255,255,${0.2+((i*37)%60)/100})`;
+    ctx.fillRect((i*211)%W, (i*97)%H, 2, 2);
+  }
+  const throb = 1+Math.sin(G.time*3)*0.03;
+  ctx.save(); ctx.translate(W/2, 320); ctx.scale(throb,throb);
+  txt("SATURN DOWN", 0, 0, 74, "#ff5aa0");
+  txt("SATURN DOWN", -3, -3, 74, "#ffd24a");
+  ctx.restore();
+  txt("JMACK'S JOURNEY", W/2, 375, 26, "#b78be0");
+  txt("One man. One gig. Four increasingly personal obstacles.", W/2, 420, 15, "#e8ddc8", "center", "Courier New");
+  if ((G.time*2|0)%2===0) txt("PRESS ENTER TO RIDE THE STORM", W/2, 490, 22, "#7dffa1");
+  txt("arrows move · M mutes · dignity optional", W/2, 545, 12, "#8a7aa0", "center", "Courier New");
+}
+function drawIntro(){
+  const inf=LEVEL_INFO[G.level];
+  ctx.fillStyle="#0b0710"; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle="#5a3b7d"; ctx.strokeRect(90,90,W-180,H-180);
+  txt(inf.sub, W/2, 150, 18, "#b78be0");
+  txt(inf.name, W/2, 205, 56, "#ffd24a");
+  txt(inf.goal, W/2, 270, 17, "#e8ddc8", "center", "Courier New");
+  inf.tips.forEach((t,i)=> txt(t, W/2, 330+i*34, 14, "#8fe3ff", "center", "Courier New"));
+  if ((G.time*2|0)%2===0) txt("PRESS ENTER", W/2, 500, 24, "#7dffa1");
+}
+function drawDead(){
+  ctx.fillStyle="rgba(10,4,8,0.86)"; ctx.fillRect(0,0,W,H);
+  txt("GIG CANCELLED", W/2, 220, 60, "#ff5a5a");
+  txt(`Cause of failure: ${G.deathMsg||"ROCK & ROLL"}`, W/2, 290, 17, "#e8ddc8","center","Courier New");
+  txt(`SCORE SO FAR: ${G.score}`, W/2, 340, 26, "#ffd24a");
+  txt('Jill was right about you. Prove her wrong.', W/2, 390, 14, "#8a7aa0","center","Courier New");
+  if ((G.time*2|0)%2===0) txt(`PRESS ENTER TO RETRY LEVEL ${G.level}`, W/2, 460, 20, "#7dffa1");
+}
+function drawWon(){
+  ctx.fillStyle="#0b0710"; ctx.fillRect(0,0,W,H);
+  for (let i=0;i<60;i++){ // confetti storm
+    const x=(i*163 + G.time*80*(1+i%3))%W;
+    const y=(i*89 + G.time*(60+i%5*30))%H;
+    ctx.fillStyle=["#ff5aa0","#ffd24a","#7dffa1","#8fe3ff"][i%4];
+    ctx.fillRect(x,y,5,9);
+  }
+  const throb=1+Math.sin(G.time*6)*0.06;
+  ctx.save(); ctx.translate(W/2,230); ctx.scale(throb,throb);
+  txt("YOU ROCKED IT!", 0,0, 66, "#ffd24a");
+  txt("YOU ROCKED IT!", -3,-3, 66, "#ff5aa0");
+  ctx.restore();
+  txt("The crowd forgets every tomato. Saturn Down rises.", W/2, 310, 16, "#e8ddc8","center","Courier New");
+  txt(`FINAL SCORE: ${G.score}`, W/2, 365, 30, "#7dffa1");
+  txt("Joel and Combs left before the encore. Typical.", W/2, 420, 13, "#8a7aa0","center","Courier New");
+  if ((G.time*2|0)%2===0) txt("PRESS ENTER — TOUR CONTINUES AT THE MENU", W/2, 490, 18, "#8fe3ff");
+}
+
+/* ---------------------------------------------------------------------
+   MAIN LOOP
+--------------------------------------------------------------------- */
+let last=0;
+function frame(t){
+  const dt=Math.min((t-last)/1000, 0.05); last=t; G.time+=dt;
+  G.inv=Math.max(0,G.inv-dt); G.shake=Math.max(0,G.shake-dt);
+  updatePopups(dt);
+
+  if (G.state==="play") LEVELS[G.level].update(dt);
+
+  ctx.save();
+  if (G.shake>0) ctx.translate(rnd(-6,6)*G.shake, rnd(-6,6)*G.shake);
+
+  if (G.state==="menu")      drawMenu();
+  else if (G.state==="intro")drawIntro();
+  else if (G.state==="won")  drawWon();
+  else {
+    LEVELS[G.level].draw();
+    drawHUD(LEVELS[G.level].hudExtra());
+    if (G.state==="dead") drawDead();
+  }
+  drawPopups();
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
